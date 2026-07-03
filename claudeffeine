@@ -1,0 +1,38 @@
+#!/bin/bash
+# claudeffeine — keep the Mac awake through lid close while AI coding agents run.
+set -u
+
+CONF="/etc/claudeffeine.conf"
+PLIST="/Library/LaunchDaemons/com.claudeffeine.daemon.plist"
+INSTALL_PATH="/usr/local/bin/claudeffeine"
+LOG="/var/log/claudeffeine.log"
+
+# Defaults; /etc/claudeffeine.conf overrides.
+POLL_INTERVAL=5
+BATTERY_FLOOR=10
+CPU_THRESHOLD=3
+# Tier 1: terminal-attached agent CLIs (word-bounded basenames).
+TTY_PATTERNS='(^|[/ ])(claude|codex|opencode|cursor-agent|gemini|amp)( |$)'
+# Always-on infra that must never keep the Mac awake (applies to tier 1 only).
+EXCLUDE_PATTERNS='daemon run|--bg-spare|--bg-pty-host|chrome-native-host|\.app/Contents'
+# Tier 2: GUI-embedded agents, counted only when CPU >= CPU_THRESHOLD.
+CPU_PATTERNS='language_server'
+
+[ -f "$CONF" ] && . "$CONF"
+
+# stdin: `ps axo tty=,pcpu=,command=` -> stdout: one line per active agent.
+detect_agents() {
+  awk -v tty_re="$TTY_PATTERNS" -v ex_re="$EXCLUDE_PATTERNS" \
+      -v cpu_re="$CPU_PATTERNS" -v cpu_min="$CPU_THRESHOLD" '
+    {
+      tty=$1; cpu=$2+0
+      cmd=$0; sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "", cmd)
+      if (tty ~ /^ttys/ && cmd ~ tty_re && cmd !~ ex_re) { print; next }
+      if (cmd ~ cpu_re && cpu >= cpu_min) print
+    }'
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  echo "claudeffeine: no command given" >&2
+  exit 1
+fi
