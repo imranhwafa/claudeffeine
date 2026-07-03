@@ -242,6 +242,157 @@ cmd_status() {
   fi
 }
 
+menubar_swift_source() {
+  cat <<'SWIFT'
+import AppKit
+
+let stateDir = "/Users/Shared/.claudeffeine"
+let statusPath = stateDir + "/status"
+let disabledPath = stateDir + "/disabled"
+
+func readStatus() -> [String: String] {
+    guard let text = try? String(contentsOfFile: statusPath, encoding: .utf8) else { return [:] }
+    var d: [String: String] = [:]
+    for line in text.split(separator: "\n") {
+        if let i = line.firstIndex(of: "=") {
+            d[String(line[..<i])] = String(line[line.index(after: i)...])
+        }
+    }
+    return d
+}
+
+class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    var item: NSStatusItem!
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let menu = NSMenu()
+        menu.delegate = self
+        item.menu = menu
+        refreshIcon()
+        Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in self.refreshIcon() }
+    }
+
+    var paused: Bool { FileManager.default.fileExists(atPath: disabledPath) }
+
+    func daemonAlive(_ s: [String: String]) -> Bool {
+        guard let u = s["updated"], let t = Double(u) else { return false }
+        let interval = Double(s["interval"] ?? "5") ?? 5
+        return Date().timeIntervalSince1970 - t < interval * 3 + 2
+    }
+
+    func refreshIcon() {
+        let s = readStatus()
+        let name = (daemonAlive(s) && !paused && s["protected"] == "1")
+            ? "cup.and.saucer.fill" : "cup.and.saucer"
+        let img = NSImage(systemSymbolName: name, accessibilityDescription: "Claudeffeine")
+        img?.isTemplate = true
+        item.button?.image = img
+        item.button?.appearsDisabled = paused || !daemonAlive(s)
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let s = readStatus()
+        func line(_ t: String) {
+            menu.addItem(NSMenuItem(title: t, action: nil, keyEquivalent: ""))
+        }
+        if !daemonAlive(s) {
+            line("Daemon: not running")
+            line("Run: sudo claudeffeine install")
+        } else {
+            line(s["protected"] == "1" ? "Keeping Mac awake" : "Sleep allowed")
+            line("Lid: " + (s["lid"] ?? "?"))
+            let agents = (s["agents"] ?? "").trimmingCharacters(in: .whitespaces)
+            if agents.isEmpty {
+                line("Agents: none")
+            } else {
+                line("Agents (" + (s["busy"] == "1" ? "working" : "idle") + "):")
+                for a in agents.split(separator: " ") {
+                    line("   " + (String(a) as NSString).lastPathComponent)
+                }
+            }
+        }
+        menu.addItem(NSMenuItem.separator())
+        let toggle = NSMenuItem(title: paused ? "Resume Claudeffeine" : "Pause Claudeffeine",
+                                action: #selector(togglePause), keyEquivalent: "t")
+        toggle.target = self
+        menu.addItem(toggle)
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(NSMenuItem(title: "Quit",
+                                action: #selector(NSApplication.terminate(_:)),
+                                keyEquivalent: "q"))
+        refreshIcon()
+    }
+
+    @objc func togglePause() {
+        let fm = FileManager.default
+        if paused {
+            try? fm.removeItem(atPath: disabledPath)
+        } else {
+            try? fm.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+            fm.createFile(atPath: disabledPath, contents: nil)
+        }
+        refreshIcon()
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()
+SWIFT
+}
+
+MENUBAR_APP="$HOME/Applications/Claudeffeine.app"
+MENUBAR_AGENT="$HOME/Library/LaunchAgents/com.claudeffeine.menubar.plist"
+
+cmd_install_menubar() {
+  command -v swiftc >/dev/null 2>&1 || {
+    echo "swiftc not found; install Xcode Command Line Tools (xcode-select --install)" >&2
+    exit 1
+  }
+  local src
+  src=$(mktemp -d)/Claudeffeine.swift
+  menubar_swift_source > "$src"
+  mkdir -p "$MENUBAR_APP/Contents/MacOS"
+  cat > "$MENUBAR_APP/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.claudeffeine.menubar</string>
+  <key>CFBundleName</key><string>Claudeffeine</string>
+  <key>CFBundleExecutable</key><string>Claudeffeine</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>LSUIElement</key><true/>
+</dict></plist>
+EOF
+  swiftc -O -o "$MENUBAR_APP/Contents/MacOS/Claudeffeine" "$src" || exit 1
+  mkdir -p "$(dirname "$MENUBAR_AGENT")"
+  cat > "$MENUBAR_AGENT" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.claudeffeine.menubar</string>
+  <key>ProgramArguments</key><array>
+    <string>$MENUBAR_APP/Contents/MacOS/Claudeffeine</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+</dict></plist>
+EOF
+  launchctl bootout "gui/$(id -u)" "$MENUBAR_AGENT" 2>/dev/null
+  launchctl bootstrap "gui/$(id -u)" "$MENUBAR_AGENT"
+  echo "menu bar app installed and started ($MENUBAR_APP)"
+}
+
+cmd_uninstall_menubar() {
+  launchctl bootout "gui/$(id -u)" "$MENUBAR_AGENT" 2>/dev/null
+  rm -f "$MENUBAR_AGENT"
+  rm -rf "$MENUBAR_APP"
+  echo "menu bar app uninstalled"
+}
+
 main() {
   case "${1:-}" in
     watch) shift; cmd_watch "$@" ;;
@@ -250,7 +401,9 @@ main() {
     status) cmd_status ;;
     pause) cmd_pause ;;
     resume) cmd_resume ;;
-    *) echo "usage: claudeffeine {install|uninstall|status|pause|resume|watch [--dry-run]}" >&2; exit 1 ;;
+    install-menubar) cmd_install_menubar ;;
+    uninstall-menubar) cmd_uninstall_menubar ;;
+    *) echo "usage: claudeffeine {install|uninstall|install-menubar|uninstall-menubar|status|pause|resume|watch [--dry-run]}" >&2; exit 1 ;;
   esac
 }
 
