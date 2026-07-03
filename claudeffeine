@@ -17,6 +17,14 @@ TTY_PATTERNS='(^|[/ ])(claude|codex|opencode|cursor-agent|gemini|amp)( |$)'
 EXCLUDE_PATTERNS='daemon run|--bg-spare|--bg-pty-host|chrome-native-host|\.app/Contents'
 # Tier 2: GUI-embedded agents, counted only when CPU >= CPU_THRESHOLD.
 CPU_PATTERNS='language_server'
+# Lid-closed mode: agent counts as "working" at >= this CPU%; idle for
+# IDLE_GRACE consecutive polls releases the keep-awake.
+ACTIVE_CPU=2
+IDLE_GRACE=12
+SOUNDS=1
+SOUND_LID="/System/Library/Sounds/Submarine.aiff"
+SOUND_DONE="/System/Library/Sounds/Glass.aiff"
+STATE_DIR="/Users/Shared/.claudeffeine"
 
 [ -f "$CONF" ] && . "$CONF"
 
@@ -35,6 +43,7 @@ detect_agents() {
 DRY=0
 PS_CMD="ps axo tty=,pcpu=,command="
 PMSET_BATT_CMD="pmset -g batt"
+IOREG_CMD="ioreg -r -k AppleClamshellState -d 4"
 
 # Logs go to stderr so command substitution of watch_once stays clean.
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >&2; }
@@ -56,32 +65,101 @@ set_protection() { # 1|0, reason
   else log "ERROR: pmset -a disablesleep $1 failed ($2)"; return 1; fi
 }
 
-# One poll decision; prints 1 (protect) or 0 (allow sleep).
-watch_once() {
-  local agents want=0
+lid_closed() { eval "$IOREG_CMD" 2>/dev/null | grep -q '"AppleClamshellState" = Yes'; }
+
+play_sound() { # path, label
+  [ "$SOUNDS" = "1" ] || return 0
+  if [ "$DRY" -eq 1 ]; then log "DRY: sound $2 ($1)"; return 0; fi
+  log "sound $2"
+  afplay "$1" >/dev/null 2>&1 &
+}
+
+# stdin: detected-agent lines -> stdout: those working at >= ACTIVE_CPU.
+# Fallback: if no line has a parsable CPU field, activity is unknowable, so
+# presence counts as busy and everything is printed.
+busy_agents() {
+  awk -v min="$ACTIVE_CPU" '
+    {
+      lines[NR]=$0
+      if ($2 ~ /^[0-9]+(\.[0-9]+)?$/) { has_cpu=1; if ($2+0 >= min) print }
+    }
+    END { if (NR > 0 && !has_cpu) for (i=1; i<=NR; i++) print lines[i] }'
+}
+
+status_write() { # protected lid busy paused agents
+  mkdir -p "$STATE_DIR" 2>/dev/null
+  {
+    echo "updated=$(date +%s)"
+    echo "interval=$POLL_INTERVAL"
+    echo "protected=$1"
+    echo "lid=$2"
+    echo "busy=$3"
+    echo "paused=$4"
+    echo "agents=$5"
+  } > "$STATE_DIR/status" 2>/dev/null
+}
+
+# One poll. Globals in/out: state (0/1 protection), lid_state (open/closed),
+# idle_count (consecutive not-busy polls while protected with lid closed).
+watch_tick() {
+  local agents busy lid paused=0 want reason names busyflag
   agents=$(eval "$PS_CMD" | detect_agents)
-  [ -n "$agents" ] && want=1
-  if [ "$want" -eq 1 ] && battery_low; then
-    log "battery <= ${BATTERY_FLOOR}% on battery power; overriding protection"
-    want=0
+  busy=""; [ -n "$agents" ] && busy=$(busy_agents <<<"$agents")
+  lid="open"; lid_closed && lid="closed"
+  [ -e "$STATE_DIR/disabled" ] && paused=1
+
+  want=0; reason=""
+  if [ "$paused" -eq 1 ]; then
+    reason="paused via toggle"; idle_count=0
+  elif [ -n "$agents" ] && battery_low; then
+    reason="battery <= ${BATTERY_FLOOR}% on battery power"; idle_count=0
+  elif [ "$lid" = "open" ]; then
+    idle_count=0
+    if [ -n "$agents" ]; then want=1; reason="agents present"
+    else reason="no active agents"; fi
+  else # lid closed: presence is not enough, agents must be working
+    if [ -n "$busy" ]; then
+      want=1; reason="agents working"; idle_count=0
+    elif [ "$state" -eq 1 ]; then
+      idle_count=$((idle_count + 1))
+      if [ "$idle_count" -ge "$IDLE_GRACE" ]; then
+        want=0; reason="agents finished (idle ${idle_count} polls)"
+      else
+        want=1; reason="idle grace ${idle_count}/${IDLE_GRACE}"
+      fi
+    else
+      reason="no working agents"; idle_count=0
+    fi
   fi
-  echo "$want"
+
+  if [ "$lid" = "closed" ] && [ "$lid_state" = "open" ] && [ "$want" -eq 1 ]; then
+    play_sound "$SOUND_LID" "lid-close"
+  fi
+  lid_state=$lid
+
+  if [ "$want" -ne "$state" ]; then
+    if [ "$want" -eq 1 ]; then
+      names=$(echo "$agents" | awk '{print $3}' | sort -u | tr '\n' ' ')
+      set_protection 1 "$reason: $names" && state=1
+    else
+      case "$reason" in agents\ finished*) play_sound "$SOUND_DONE" "agents-finished" ;; esac
+      set_protection 0 "$reason" && state=0
+    fi
+  fi
+
+  busyflag=0; [ -n "$busy" ] && busyflag=1
+  status_write "$state" "$lid" "$busyflag" "$paused" \
+    "$(echo "$agents" | awk 'NF {print $3}' | sort -u | tr '\n' ' ')"
 }
 
 cmd_watch() {
   [ "${1:-}" = "--dry-run" ] && DRY=1
   trap 'set_protection 0 "watcher exiting"; trap - EXIT; exit 0' INT TERM EXIT
   set_protection 0 "startup reset"
-  local state=0 want
+  state=0; idle_count=0
+  lid_state="open"; lid_closed && lid_state="closed"
   while true; do
-    want=$(watch_once)
-    if [ "$want" -ne "$state" ]; then
-      if [ "$want" -eq 1 ]; then
-        set_protection 1 "agents active: $(eval "$PS_CMD" | detect_agents | awk '{print $3}' | sort -u | tr '\n' ' ')" && state=1
-      else
-        set_protection 0 "no active agents" && state=0
-      fi
-    fi
+    watch_tick
     sleep "$POLL_INTERVAL"
   done
 }
@@ -97,12 +175,18 @@ cmd_install() {
 POLL_INTERVAL=$POLL_INTERVAL
 BATTERY_FLOOR=$BATTERY_FLOOR
 CPU_THRESHOLD=$CPU_THRESHOLD
+ACTIVE_CPU=$ACTIVE_CPU
+IDLE_GRACE=$IDLE_GRACE
+SOUNDS=$SOUNDS
+SOUND_LID='$SOUND_LID'
+SOUND_DONE='$SOUND_DONE'
 TTY_PATTERNS='$TTY_PATTERNS'
 EXCLUDE_PATTERNS='$EXCLUDE_PATTERNS'
 CPU_PATTERNS='$CPU_PATTERNS'
 EOF
     echo "wrote $CONF"
   fi
+  mkdir -p "$STATE_DIR" && chmod 777 "$STATE_DIR"
   cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -130,6 +214,15 @@ cmd_uninstall() {
   echo "uninstalled; disablesleep reset to 0 ($CONF kept)"
 }
 
+cmd_pause() {
+  mkdir -p "$STATE_DIR" 2>/dev/null
+  touch "$STATE_DIR/disabled" && echo "paused (protection forced off until resume)"
+}
+
+cmd_resume() {
+  rm -f "$STATE_DIR/disabled" && echo "resumed"
+}
+
 cmd_status() {
   if launchctl print system/com.claudeffeine.daemon >/dev/null 2>&1; then
     echo "daemon:       running"
@@ -137,6 +230,8 @@ cmd_status() {
     echo "daemon:       not loaded"
   fi
   echo "disablesleep: $(sleep_disabled_now)  (1 = lid-close protected)"
+  if [ -e "$STATE_DIR/disabled" ]; then echo "paused:       yes (claudeffeine resume)"
+  else echo "paused:       no"; fi
   local agents
   agents=$(eval "$PS_CMD" | detect_agents)
   if [ -n "$agents" ]; then
@@ -153,10 +248,12 @@ main() {
     install) cmd_install ;;
     uninstall) cmd_uninstall ;;
     status) cmd_status ;;
-    *) echo "usage: claudeffeine {install|uninstall|status|watch [--dry-run]}" >&2; exit 1 ;;
+    pause) cmd_pause ;;
+    resume) cmd_resume ;;
+    *) echo "usage: claudeffeine {install|uninstall|status|pause|resume|watch [--dry-run]}" >&2; exit 1 ;;
   esac
 }
 
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   main "$@"
 fi
