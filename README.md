@@ -6,6 +6,10 @@ An Amphetamine-style keep-awake daemon for macOS (Apple Silicon included): while
 
 macOS gives userspace no way to veto clamshell sleep at the moment the lid closes, so (like Amphetamine's closed-display mode) claudeffeine works proactively: a root LaunchDaemon polls every 5 seconds and keeps `pmset -a disablesleep` set to `1` while agents are detected, and `0` otherwise. The flag is always correct *before* the lid closes.
 
+**Lid-closed mode is stricter than lid-open mode.** With the lid open, any agent session counts (presence). Once the lid closes, an agent must be *actually working* (process CPU ≥ 2%, `ACTIVE_CPU`) — a prompt someone left open by accident won't pin the Mac awake. If CPU can't be read at all, detection falls back to presence. CPU dips between tool calls won't drop you mid-task: agents must be idle for ~60 s (`IDLE_GRACE` × poll interval) before the keep-awake releases.
+
+**Sounds:** a "doob" (Submarine) when the lid closes while protected, and a chime (Glass) when the agents finish and the Mac is released to sleep. Set `SOUNDS=0` in the conf to silence, or point `SOUND_LID`/`SOUND_DONE` at other `.aiff` files.
+
 Detection has two tiers, from a single `ps` snapshot:
 
 - **Terminal agents** (`claude`, `codex`, `opencode`, `cursor-agent`, `gemini`, `amp`): counted when running with a controlling TTY. An exclude list keeps always-on infrastructure — the Claude desktop app, Claude Code's background daemon, `--bg-spare`/`--bg-pty-host` workers, chrome-native-host — from pinning the Mac awake forever.
@@ -17,10 +21,16 @@ Detection has two tiers, from a single `ps` snapshot:
 
 ```bash
 sudo ./claudeffeine install    # installs to /usr/local/bin, starts the LaunchDaemon
-claudeffeine status            # daemon state, disablesleep value, detected agents
+./claudeffeine install-menubar # builds + starts the menu bar app (no sudo, needs swiftc)
+claudeffeine status            # daemon state, disablesleep value, paused?, detected agents
+claudeffeine pause             # force protection off until resume (menu toggle does the same)
+claudeffeine resume
 sudo claudeffeine uninstall    # stops daemon, resets disablesleep to 0
+claudeffeine uninstall-menubar # removes the menu bar app + its LaunchAgent
 ./claudeffeine watch --dry-run # foreground test; logs decisions, never touches pmset
 ```
+
+**Menu bar:** a cup icon — filled while the Mac is being kept awake, dimmed when paused or the daemon isn't running. The dropdown shows protection state, lid state, and which agents are running (working vs idle), plus a Pause/Resume toggle. It talks to the root daemon through `/Users/Shared/.claudeffeine/` (`status` written by the daemon each poll; a `disabled` flag file for the toggle).
 
 Configuration lives in `/etc/claudeffeine.conf` (poll interval, battery floor, CPU threshold, and the three detection regexes). Logs: `/var/log/claudeffeine.log` (state transitions only).
 
