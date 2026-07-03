@@ -86,9 +86,73 @@ cmd_watch() {
   done
 }
 
+need_root() { [ "$(id -u)" -eq 0 ] || { echo "claudeffeine $1 requires sudo" >&2; exit 1; }; }
+
+cmd_install() {
+  need_root install
+  cp "${BASH_SOURCE[0]}" "$INSTALL_PATH" && chmod 755 "$INSTALL_PATH"
+  if [ ! -f "$CONF" ]; then
+    cat > "$CONF" <<EOF
+# claudeffeine configuration (sourced by the daemon; shell syntax)
+POLL_INTERVAL=$POLL_INTERVAL
+BATTERY_FLOOR=$BATTERY_FLOOR
+CPU_THRESHOLD=$CPU_THRESHOLD
+TTY_PATTERNS='$TTY_PATTERNS'
+EXCLUDE_PATTERNS='$EXCLUDE_PATTERNS'
+CPU_PATTERNS='$CPU_PATTERNS'
+EOF
+    echo "wrote $CONF"
+  fi
+  cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.claudeffeine.daemon</string>
+  <key>ProgramArguments</key><array>
+    <string>$INSTALL_PATH</string><string>watch</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>$LOG</string>
+  <key>StandardErrorPath</key><string>$LOG</string>
+</dict></plist>
+EOF
+  launchctl bootout system "$PLIST" 2>/dev/null
+  launchctl bootstrap system "$PLIST"
+  echo "installed and started com.claudeffeine.daemon (log: $LOG)"
+}
+
+cmd_uninstall() {
+  need_root uninstall
+  launchctl bootout system "$PLIST" 2>/dev/null
+  rm -f "$PLIST" "$INSTALL_PATH"
+  pmset -a disablesleep 0
+  echo "uninstalled; disablesleep reset to 0 ($CONF kept)"
+}
+
+cmd_status() {
+  if launchctl print system/com.claudeffeine.daemon >/dev/null 2>&1; then
+    echo "daemon:       running"
+  else
+    echo "daemon:       not loaded"
+  fi
+  echo "disablesleep: $(sleep_disabled_now)  (1 = lid-close protected)"
+  local agents
+  agents=$(eval "$PS_CMD" | detect_agents)
+  if [ -n "$agents" ]; then
+    echo "active agents:"
+    echo "$agents" | sed 's/^/  /'
+  else
+    echo "active agents: none"
+  fi
+}
+
 main() {
   case "${1:-}" in
     watch) shift; cmd_watch "$@" ;;
+    install) cmd_install ;;
+    uninstall) cmd_uninstall ;;
+    status) cmd_status ;;
     *) echo "usage: claudeffeine {install|uninstall|status|watch [--dry-run]}" >&2; exit 1 ;;
   esac
 }
