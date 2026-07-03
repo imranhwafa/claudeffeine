@@ -32,7 +32,67 @@ detect_agents() {
     }'
 }
 
+DRY=0
+PS_CMD="ps axo tty=,pcpu=,command="
+PMSET_BATT_CMD="pmset -g batt"
+
+# Logs go to stderr so command substitution of watch_once stays clean.
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >&2; }
+
+# 0 when on battery power AND charge <= BATTERY_FLOOR.
+battery_low() {
+  local batt pct
+  batt=$(eval "$PMSET_BATT_CMD")
+  echo "$batt" | grep -q "Battery Power" || return 1
+  pct=$(echo "$batt" | grep -oE '[0-9]+%' | head -1 | tr -d '%')
+  [ -n "$pct" ] && [ "$pct" -le "$BATTERY_FLOOR" ]
+}
+
+sleep_disabled_now() { pmset -g | awk '/^[[:space:]]*SleepDisabled/ {print $2; f=1} END {if (!f) print 0}'; }
+
+set_protection() { # 1|0, reason
+  if [ "$DRY" -eq 1 ]; then log "DRY: would set disablesleep=$1 ($2)"; return 0; fi
+  if pmset -a disablesleep "$1"; then log "disablesleep=$1 ($2)"
+  else log "ERROR: pmset -a disablesleep $1 failed ($2)"; return 1; fi
+}
+
+# One poll decision; prints 1 (protect) or 0 (allow sleep).
+watch_once() {
+  local agents want=0
+  agents=$(eval "$PS_CMD" | detect_agents)
+  [ -n "$agents" ] && want=1
+  if [ "$want" -eq 1 ] && battery_low; then
+    log "battery <= ${BATTERY_FLOOR}% on battery power; overriding protection"
+    want=0
+  fi
+  echo "$want"
+}
+
+cmd_watch() {
+  [ "${1:-}" = "--dry-run" ] && DRY=1
+  trap 'set_protection 0 "watcher exiting"; trap - EXIT; exit 0' INT TERM EXIT
+  set_protection 0 "startup reset"
+  local state=0 want
+  while true; do
+    want=$(watch_once)
+    if [ "$want" -ne "$state" ]; then
+      if [ "$want" -eq 1 ]; then
+        set_protection 1 "agents active: $(eval "$PS_CMD" | detect_agents | awk '{print $3}' | sort -u | tr '\n' ' ')" && state=1
+      else
+        set_protection 0 "no active agents" && state=0
+      fi
+    fi
+    sleep "$POLL_INTERVAL"
+  done
+}
+
+main() {
+  case "${1:-}" in
+    watch) shift; cmd_watch "$@" ;;
+    *) echo "usage: claudeffeine {install|uninstall|status|watch [--dry-run]}" >&2; exit 1 ;;
+  esac
+}
+
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-  echo "claudeffeine: no command given" >&2
-  exit 1
+  main "$@"
 fi
