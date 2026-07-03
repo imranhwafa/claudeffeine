@@ -105,5 +105,9 @@ for key in updated interval protected lid busy paused agents; do
 done
 contains "status agents lists claude" "agents=.*claude" "$(cat "$STATE_DIR/status")"
 
+# 13. launchd runs daemons without HOME; set -u must not kill the script
+out=$(env -u HOME bash ./claudeffeine 2>&1)
+not_contains "runs without HOME set" "unbound variable" "$out"
+
 rm -rf "$STATE_DIR"
 [ "$fails" -eq 0 ] && echo "ALL PASS" || { echo "$fails FAILURES"; exit 1; }

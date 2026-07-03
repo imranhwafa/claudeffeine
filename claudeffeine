@@ -345,8 +345,10 @@ app.run()
 SWIFT
 }
 
-MENUBAR_APP="$HOME/Applications/Claudeffeine.app"
-MENUBAR_AGENT="$HOME/Library/LaunchAgents/com.claudeffeine.menubar.plist"
+# ${HOME:-}: launchd runs the daemon without HOME; only the user-invoked
+# menubar commands need it.
+MENUBAR_APP="${HOME:-}/Applications/Claudeffeine.app"
+MENUBAR_AGENT="${HOME:-}/Library/LaunchAgents/com.claudeffeine.menubar.plist"
 
 cmd_install_menubar() {
   command -v swiftc >/dev/null 2>&1 || {
