@@ -1,7 +1,5 @@
 dist/
 .DS_Store
-
-# Karpathy guidelines bundle (local only, not part of claudeffeine)
 CLAUDE.md
 CURSOR.md
 EXAMPLES.md
