@@ -37,7 +37,7 @@ PS_BUSY_AGENT="printf 'ttys001 13.8 /Users/x/.local/bin/claude\n'"
 PS_NOTHING="printf '??  0.1 /sbin/launchd\n'"
 PS_NO_CPU="printf 'ttys001   /Users/x/.local/bin/claude\n'"
 
-reset_tick() { state=0; lid_state="open"; idle_count=0; rm -f "$STATE_DIR/disabled"; }
+reset_tick() { state=0; lid_state="open"; idle_count=0; batt_warn_at=0; rm -f "$STATE_DIR/disabled"; }
 
 # 4. lid open + idle agent -> presence rule protects
 reset_tick; IOREG_CMD=$LID_OPEN; PS_CMD=$PS_IDLE_AGENT
@@ -100,12 +100,63 @@ contains "status shows paused" "paused=1" "$(cat "$STATE_DIR/status")"
 # 12. status file has all keys
 reset_tick; IOREG_CMD=$LID_OPEN; PS_CMD=$PS_BUSY_AGENT
 watch_tick 2>/dev/null
-for key in updated interval protected lid busy paused agents; do
+for key in updated interval protected lid busy paused battwarn agents; do
   contains "status key $key" "^$key=" "$(cat "$STATE_DIR/status")"
 done
 contains "status agents lists claude" "agents=.*claude" "$(cat "$STATE_DIR/status")"
 
-# 13. launchd runs daemons without HOME; set -u must not kill the script
+# 13. low battery warn: beep once, protection held during grace
+PMSET_LOW="printf '%s\n' \"Now drawing from 'Battery Power'\" ' -InternalBattery-0 (id=123)	18%; discharging;'"
+reset_tick; IOREG_CMD=$LID_OPEN; PS_CMD=$PS_BUSY_AGENT
+PMSET_BATT_CMD=$PMSET_LOW; BATTERY_GRACE=3600
+watch_tick 2>"$errf"
+contains "low-battery beep on warn" "sound low-battery" "$(cat "$errf")"
+expect "protection held during battery grace" 1 "$state"
+contains "status battwarn=1 during grace" "battwarn=1" "$(cat "$STATE_DIR/status")"
+watch_tick 2>"$errf"
+not_contains "no repeat low-battery beep" "sound low-battery" "$(cat "$errf")"
+
+# 14. battery grace expired -> release, battwarn=2
+BATTERY_GRACE=0
+watch_tick 2>"$errf"
+expect "battery grace expiry releases" 0 "$state"
+contains "release logs battery reason" "battery <= ${BATTERY_WARN}%" "$(cat "$errf")"
+contains "status battwarn=2 after expiry" "battwarn=2" "$(cat "$STATE_DIR/status")"
+
+# 15. plugging in cancels the countdown and re-protects
+PMSET_BATT_CMD="printf '%s\n' \"Now drawing from 'AC Power'\" ' -InternalBattery-0 (id=123)	18%; charging;'"
+watch_tick 2>"$errf"
+expect "plugged in re-protects" 1 "$state"
+expect "plugged in resets warn timer" 0 "$batt_warn_at"
+contains "status battwarn=0 on AC" "battwarn=0" "$(cat "$STATE_DIR/status")"
+BATTERY_GRACE=300
+PMSET_BATT_CMD="printf '%s\n' \"Now drawing from 'AC Power'\""
+
+# 16. play_sound retries once when afplay fails
+afplay_calls="$STATE_DIR/afplay_calls"
+afplay() { echo x >> "$afplay_calls"; return 1; }
+DRY=0; SOUNDS=1
+play_sound /dev/null test 2>/dev/null
+wait
+expect "afplay retried once on failure" 2 "$(wc -l < "$afplay_calls" | tr -d ' ')"
+unset -f afplay
+DRY=1
+
+# 17. lid close between slow polls triggers a prompt tick (and sound)
+lidf="$STATE_DIR/lidstate"; echo No > "$lidf"
+IOREG_CMD="printf '\"AppleClamshellState\" = %s\n' \"\$(cat $lidf)\""
+PS_CMD=$PS_BUSY_AGENT; POLL_INTERVAL=60
+watchlog="$STATE_DIR/watchlog"
+( cmd_watch --dry-run ) 2>"$watchlog" &
+watch_pid=$!
+sleep 2
+echo Yes > "$lidf"
+sleep 3
+kill "$watch_pid" 2>/dev/null; wait "$watch_pid" 2>/dev/null
+contains "prompt lid-close sound between polls" "sound lid-close" "$(cat "$watchlog")"
+POLL_INTERVAL=5
+
+# 18. launchd runs daemons without HOME; set -u must not kill the script
 out=$(env -u HOME bash ./claudeffeine 2>&1)
 not_contains "runs without HOME set" "unbound variable" "$out"
 

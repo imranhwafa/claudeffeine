@@ -30,9 +30,10 @@ The menu bar app is compiled on your machine with `swiftc` (Xcode Command Line T
 
 - **Lid open** — any running agent session keeps the Mac awake (presence is enough).
 - **Lid closed** — agents must be *actually working* (≥ 2% CPU). A prompt someone left open by accident won't pin your Mac awake. Brief CPU dips between tool calls are fine: release waits for ~60 s of continuous idleness.
-- **Sounds** — a submarine "doob" when the lid closes under protection; a glass chime when the agents finish and the Mac is released to sleep.
+- **Sounds** — a submarine "doob" within about a second of the lid closing under protection (the lid is polled every second, independent of the agent scan); a glass chime when the agents finish and the Mac is released to sleep.
+- **Auto-dim** — `disablesleep` keeps the panel lit behind a closed lid, so the menu bar app dims the display when the lid closes under protection and restores your brightness when it reopens. The pre-dim level is saved to disk, so an app restart or a dead daemon can't leave the panel stuck dim.
 - **Menu bar** — a cup icon (filled = keeping awake, dimmed = paused/daemon down). Dropdown shows protection state, lid state, and each agent with working/idle status, plus a Pause/Resume toggle.
-- **Battery safeguard** — at ≤ 10% on battery power, protection is forced off so a closed laptop can't drain itself to zero.
+- **Battery safeguard** — at ≤ 20% on battery power, a Ping beep sounds and a notification warns that the Mac will be allowed to sleep in 5 minutes; plug in to cancel the countdown. At ≤ 10% protection is forced off immediately, so a closed laptop can't drain itself to zero. Thresholds are configurable (`BATTERY_WARN`, `BATTERY_GRACE`, `BATTERY_FLOOR`).
 - **Fail-safe** — `disablesleep` resets to 0 on daemon start, exit, crash, and uninstall. A dead daemon can never leave your Mac insomniac.
 
 ## CLI
