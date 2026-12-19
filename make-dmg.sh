@@ -15,15 +15,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 echo "Installing the Claudeffeine sleep-guard daemon..."
 sudo ./claudeffeine install
-if command -v swiftc >/dev/null 2>&1; then
-  echo "Installing the menu bar app..."
-  ./claudeffeine install-menubar
-else
-  echo "Skipping menu bar app: swiftc not found (run 'xcode-select --install',"
-  echo "then 'claudeffeine install-menubar')."
-fi
 echo
-claudeffeine status
+./claudeffeine status
 echo
 echo "Installed. You can eject the disk image now."
 read -r -p "Press Return to close this window."
@@ -32,25 +25,27 @@ EOF
 cat > "$staging/Uninstall Claudeffeine.command" <<'EOF'
 #!/bin/bash
 set -euo pipefail
-sudo claudeffeine uninstall || true
-/usr/local/bin/claudeffeine uninstall-menubar 2>/dev/null || true
+cd "$(dirname "$0")"
+./claudeffeine uninstall-menubar
+sudo ./claudeffeine uninstall
 echo "Uninstalled."
 read -r -p "Press Return to close this window."
 EOF
 
 cat > "$staging/README.txt" <<'EOF'
-Claudeffeine — keeps your Mac awake through lid close while AI coding agents
-(Claude Code, Codex, OpenCode, a busy Antigravity) are running; sleeps
-normally otherwise.
+Auto keeps your Mac awake while agents work and allows normal sleep when
+they finish. Wait for the filled cup before closing the lid. Always On keeps
+the Mac awake even without agents. Battery limits apply in both modes.
 
 Install:   double-click "Install Claudeffeine.command"
            (if macOS blocks it: right-click -> Open the first time)
 Uninstall: double-click "Uninstall Claudeffeine.command"
 
-After install you get:
+The installer includes
   - a root daemon (com.claudeffeine.daemon) that manages pmset disablesleep
-  - a menu bar cup icon: status dropdown + Pause/Resume toggle
-  - CLI: claudeffeine {status|pause|resume}
+  - a menu bar cup icon with Auto, Always On and Pause/Resume
+  - CLI commands including claudeffeine mode auto and claudeffeine mode always
+Install Xcode Command Line Tools for task detection and the menu bar app.
 Config: /etc/claudeffeine.conf    Log: /var/log/claudeffeine.log
 EOF
 

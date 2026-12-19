@@ -2,10 +2,11 @@
 # claudeffeine — keep the Mac awake through lid close while AI coding agents run.
 set -u
 
-CONF="/etc/claudeffeine.conf"
+CONF="${CLAUDEFFEINE_CONF:-/etc/claudeffeine.conf}"
 PLIST="/Library/LaunchDaemons/com.claudeffeine.daemon.plist"
 INSTALL_PATH="/usr/local/bin/claudeffeine"
 LOG="/var/log/claudeffeine.log"
+ACTIVITY="/usr/local/bin/claudeffeine-activity"
 
 # Defaults; /etc/claudeffeine.conf overrides.
 POLL_INTERVAL=5
@@ -16,52 +17,84 @@ BATTERY_WARN=20
 BATTERY_GRACE=300
 CPU_THRESHOLD=3
 # Tier 1: terminal-attached agent CLIs (word-bounded basenames).
-TTY_PATTERNS='(^|[/ ])(claude|codex|opencode|cursor-agent|gemini|amp)( |$)'
+TTY_PATTERNS='(^|[/ ])(claude|codex|opencode|cursor-agent|gemini|amp|aider|goose|auggie|agy|cline|copilot|droid|crush|qwen)( |$)'
 # Always-on infra that must never keep the Mac awake (applies to tier 1 only).
 EXCLUDE_PATTERNS='daemon run|--bg-spare|--bg-pty-host|chrome-native-host|\.app/Contents'
 # Tier 2: GUI-embedded agents, counted only when CPU >= CPU_THRESHOLD.
 CPU_PATTERNS='language_server'
-# Lid-closed mode: agent counts as "working" at >= this CPU%; idle for
-# IDLE_GRACE consecutive polls releases the keep-awake.
+# CPU fallback for agents without task status, with either lid position.
 ACTIVE_CPU=2
 IDLE_GRACE=12
 SOUNDS=1
 SOUND_LID="/System/Library/Sounds/Submarine.aiff"
+# Lid-close chime always plays on the built-in speaker at >= this volume
+# (like a charge chime), even with headphones plugged in; the default output
+# device for everything else is left alone. Needs the spkplay helper (built
+# during install); falls back to afplay on the default output without it.
+LID_VOLUME=0.75
+SPKPLAY="/usr/local/bin/claudeffeine-spkplay"
 SOUND_DONE="/System/Library/Sounds/Glass.aiff"
 SOUND_BATT="/System/Library/Sounds/Ping.aiff"
 STATE_DIR="/Users/Shared/.claudeffeine"
 
 [ -f "$CONF" ] && . "$CONF"
 
-# stdin: `ps axo tty=,pcpu=,command=` -> stdout: one line per active agent.
+# Session hints followed by ps rows. Keep arguments out of status and logs.
 detect_agents() {
-  awk -v tty_re="$TTY_PATTERNS" -v ex_re="$EXCLUDE_PATTERNS" \
+  awk -v tty_re="$TTY_PATTERNS" -v ex_re="$EXCLUDE_PATTERNS" -v active="$ACTIVE_CPU" \
       -v cpu_re="$CPU_PATTERNS" -v cpu_min="$CPU_THRESHOLD" '
+    function record(name, state) {
+      if (agents[name] != "busy" && (agents[name] != "quiet" || state == "busy"))
+        agents[name]=state
+    }
+    $1 == "@claude" { claude[$2,$3]=$4; next }
+    $1 == "@codex" {
+      codex[$2]=$3
+      # A live Codex turn may belong to a desktop client with no terminal.
+      if ($3 == "busy" && "codex" ~ tty_re) record("codex", "busy")
+      next
+    }
     {
-      tty=$1; cpu=$2+0
-      cmd=$0; sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "", cmd)
-      if (tty ~ /^ttys/ && cmd ~ tty_re && cmd !~ ex_re) { print; next }
-      if (cmd ~ cpu_re && cpu >= cpu_min) print
-    }'
+      tty=$1; cpu=$2; uid=$3; pid=$4
+      exe=$5; subcmd=$6
+      if (exe ~ /(^|\/)(node|python[0-9.]*|bun|bash|sh)$/) {
+        exe=$6; subcmd=$7; sub(/\.js$/, "", exe)
+      }
+      name=exe; sub(/^.*\//, "", name)
+      if (exe ~ cpu_re && cpu+0 >= cpu_min) { record(name, "busy"); next }
+      if (exe !~ tty_re || $0 ~ ex_re) next
+      if (name == "codex" && subcmd ~ /^(app-server|exec-server|mcp-server|remote-control)$/) next
+      if (name == "claude" && claude[uid,pid]) { record(name, claude[uid,pid]); next }
+      if ((name == "codex" && subcmd ~ /^(exec|e|review)$/) ||
+          (name == "claude" && subcmd ~ /^(-p|--print)$/)) { record(name, "busy"); next }
+      if (tty !~ /^ttys/) next
+      if (name == "codex" && codex[uid]) { record(name, codex[uid]); next }
+      record(name, cpu !~ /^[0-9]+(\.[0-9]+)?$/ || cpu+0 >= active ? "busy" : "quiet")
+    }
+    END { for (name in agents) print agents[name], name }'
 }
 
 DRY=0
-PS_CMD="ps axo tty=,pcpu=,command="
+PS_CMD="ps axo tty=,pcpu=,uid=,pid=,command="
 PMSET_BATT_CMD="pmset -g batt"
-IOREG_CMD="ioreg -r -k AppleClamshellState -d 4"
+IOREG_CMD="ioreg -r -n IOPMrootDomain -d 1"
 
-# Logs go to stderr so command substitution of watch_once stays clean.
+scan_agents() {
+  { if [ -x "$ACTIVITY" ]; then "$ACTIVITY"; fi
+    eval "$PS_CMD"
+  } | detect_agents
+}
+
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >&2; }
 
-# 0 when on battery power AND charge <= $1 percent.
-battery_below() {
-  local batt pct
+read_battery() {
+  local batt
   batt=$(eval "$PMSET_BATT_CMD")
-  echo "$batt" | grep -q "Battery Power" || return 1
-  pct=$(echo "$batt" | grep -oE '[0-9]+%' | head -1 | tr -d '%')
-  [ -n "$pct" ] && [ "$pct" -le "$1" ]
+  battery_pct=""
+  if [[ "$batt" == *"Battery Power"* && "$batt" =~ ([0-9]+)% ]]; then
+    battery_pct=${BASH_REMATCH[1]}
+  fi
 }
-battery_low() { battery_below "$BATTERY_FLOOR"; }
 
 sleep_disabled_now() { pmset -g | awk '/^[[:space:]]*SleepDisabled/ {print $2; f=1} END {if (!f) print 0}'; }
 
@@ -71,142 +104,336 @@ set_protection() { # 1|0, reason
   else log "ERROR: pmset -a disablesleep $1 failed ($2)"; return 1; fi
 }
 
-lid_closed() { eval "$IOREG_CMD" 2>/dev/null | grep -q '"AppleClamshellState" = Yes'; }
+lid_closed() { [[ $(eval "$IOREG_CMD" 2>/dev/null) == *'"AppleClamshellState" = Yes'* ]]; }
 
 play_sound() { # path, label
   [ "$SOUNDS" = "1" ] || return 0
   if [ "$DRY" -eq 1 ]; then log "DRY: sound $2 ($1)"; return 0; fi
   log "sound $2"
+  # Lid-close chime is routed to the built-in speaker via the spkplay helper.
+  if [ "$2" = "lid-close" ] && [ -x "$SPKPLAY" ]; then
+    ( "$SPKPLAY" "$1" "$LID_VOLUME" >/dev/null 2>&1 || \
+      { sleep 1; "$SPKPLAY" "$1" "$LID_VOLUME" >/dev/null 2>&1; } ) &
+    return 0
+  fi
   # Retry once: afplay can fail while CoreAudio reconfigures on lid close.
   ( afplay "$1" >/dev/null 2>&1 || { sleep 1; afplay "$1" >/dev/null 2>&1; } ) &
 }
 
-# stdin: detected-agent lines -> stdout: those working at >= ACTIVE_CPU.
-# Fallback: if no line has a parsable CPU field, activity is unknowable, so
-# presence counts as busy and everything is printed.
-busy_agents() {
-  awk -v min="$ACTIVE_CPU" '
-    {
-      lines[NR]=$0
-      if ($2 ~ /^[0-9]+(\.[0-9]+)?$/) { has_cpu=1; if ($2+0 >= min) print }
-    }
-    END { if (NR > 0 && !has_cpu) for (i=1; i<=NR; i++) print lines[i] }'
-}
-
-status_write() { # protected lid busy paused battwarn agents
-  mkdir -p "$STATE_DIR" 2>/dev/null
-  {
-    echo "updated=$(date +%s)"
-    echo "interval=$POLL_INTERVAL"
-    echo "protected=$1"
-    echo "lid=$2"
-    echo "busy=$3"
-    echo "paused=$4"
-    echo "battwarn=$5"
-    echo "agents=$6"
-  } > "$STATE_DIR/status" 2>/dev/null
-}
-
-# One poll. Globals in/out: state (0/1 protection), lid_state (open/closed),
-# idle_count (consecutive not-busy polls while protected with lid closed),
-# batt_warn_at (epoch of the low-battery warning; 0 = no warning active).
-watch_tick() {
-  local agents busy lid paused=0 want reason names busyflag battwarn=0 now
-  agents=$(eval "$PS_CMD" | detect_agents)
-  busy=""; [ -n "$agents" ] && busy=$(busy_agents <<<"$agents")
-  lid="open"; lid_closed && lid="closed"
-  [ -e "$STATE_DIR/disabled" ] && paused=1
-
-  want=0; reason=""
-  if [ "$paused" -eq 1 ]; then
-    reason="paused via toggle"; idle_count=0
-  elif [ -n "$agents" ] && battery_low; then
-    reason="battery <= ${BATTERY_FLOOR}% on battery power"; idle_count=0
-  elif [ "$lid" = "open" ]; then
-    idle_count=0
-    if [ -n "$agents" ]; then want=1; reason="agents present"
-    else reason="no active agents"; fi
-  else # lid closed: presence is not enough, agents must be working
-    if [ -n "$busy" ]; then
-      want=1; reason="agents working"; idle_count=0
-    elif [ "$state" -eq 1 ]; then
-      idle_count=$((idle_count + 1))
-      if [ "$idle_count" -ge "$IDLE_GRACE" ]; then
-        want=0; reason="agents finished (idle ${idle_count} polls)"
-      else
-        want=1; reason="idle grace ${idle_count}/${IDLE_GRACE}"
-      fi
-    else
-      reason="no working agents"; idle_count=0
-    fi
+status_write() {
+  local tmp snapshot="$mode $state $lid_state $paused $battwarn $names/$working"
+  if [ "$snapshot" = "${last_snapshot:-}" ] && [ $((now - last_update)) -lt $((2 * POLL_INTERVAL)) ]; then
+    return 0
   fi
+  # Replace atomically. Never follow a status symlink in the shared directory.
+  tmp=$(mktemp "$STATE_DIR/status.XXXXXXXX") || return 1
+  {
+    echo "updated=$now"
+    echo "interval=$POLL_INTERVAL"
+    echo "mode=$mode"
+    echo "protected=$state"
+    echo "lid=$lid_state"
+    echo "busy=$busy"
+    echo "paused=$paused"
+    echo "battwarn=$battwarn"
+    echo "agents=$names"
+    echo "working=$working"
+  } > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$STATE_DIR/status" || return 1
+  last_snapshot=$snapshot; last_update=$now
+}
 
-  # Low-battery overlay: at <= BATTERY_WARN% on battery power, beep and flag
-  # the menu bar app (battwarn=1 -> notification), then after BATTERY_GRACE
-  # seconds release the keep-awake (battwarn=2) so the Mac can't drain to
-  # zero overnight. Plugging in cancels the countdown.
-  if [ -n "$agents" ] && battery_below "$BATTERY_WARN"; then
-    now=$(date +%s)
+# One poll. state, lid_state, idle_count and batt_warn_at persist across polls.
+watch_tick() {
+  local want=0 reason="" now mode=auto paused=0 busy=0 battwarn=0 lid
+  local names="" working="" agents activity name quiet=0 battery_pct=""
+  now=$(date +%s)
+  [ -d "$STATE_DIR/always" ] && mode=always
+  if [ -e "$STATE_DIR/disabled" ]; then
+    paused=1; reason="paused via toggle"
+  elif [ "$mode" = always ]; then
+    want=1; reason="always on"
+  else
+    agents=$(scan_agents)
+    while read -r activity name; do
+      [ -n "$name" ] || continue
+      names="${names:+$names }$name"
+      case "$activity" in
+        busy) busy=1; working="${working:+$working }$name" ;;
+        quiet) quiet=1 ;;
+      esac
+    done <<<"$agents"
+    if [ "$busy" -eq 1 ]; then
+      want=1; reason="agents working: $working"
+    elif [ "$quiet" -eq 1 ] && [ "$state" -eq 1 ] && [ "${last_mode:-auto}" = auto ]; then
+      idle_count=$((idle_count + 1))
+      if [ "$idle_count" -lt "$IDLE_GRACE" ]; then want=1; fi
+    fi
+    if [ "$want" -eq 0 ]; then reason="agents finished"; fi
+  fi
+  if [ "$want" -eq 0 ] || [ "$busy" -eq 1 ] || [ "$mode" = always ]; then idle_count=0; fi
+
+  if [ "$want" -eq 1 ]; then read_battery; fi
+  if [ -n "$battery_pct" ] && [ "$battery_pct" -le "$BATTERY_FLOOR" ]; then
+    want=0; battwarn=2; reason="battery <= ${BATTERY_FLOOR}% on battery power"
+  elif [ -n "$battery_pct" ] && [ "$battery_pct" -le "$BATTERY_WARN" ]; then
     if [ "$batt_warn_at" -eq 0 ]; then
       batt_warn_at=$now
       play_sound "$SOUND_BATT" "low-battery"
     fi
     battwarn=1
     if [ $((now - batt_warn_at)) -ge "$BATTERY_GRACE" ]; then
-      battwarn=2
-      if [ "$want" -eq 1 ]; then
-        want=0; reason="battery <= ${BATTERY_WARN}% for ${BATTERY_GRACE}s, letting Mac sleep"
-      fi
+      battwarn=2; want=0; reason="battery <= ${BATTERY_WARN}% for ${BATTERY_GRACE}s, letting Mac sleep"
     fi
   else
     batt_warn_at=0
   fi
 
-  if [ "$lid" = "closed" ] && [ "$lid_state" = "open" ] && [ "$want" -eq 1 ]; then
-    play_sound "$SOUND_LID" "lid-close"
-  fi
-  lid_state=$lid
-
-  if [ "$want" -ne "$state" ]; then
-    if [ "$want" -eq 1 ]; then
-      names=$(echo "$agents" | awk '{print $3}' | sort -u | tr '\n' ' ')
-      set_protection 1 "$reason: $names" && state=1
-    else
-      case "$reason" in agents\ finished*) play_sound "$SOUND_DONE" "agents-finished" ;; esac
-      set_protection 0 "$reason" && state=0
+  if [ "$want" -ne "$state" ] && set_protection "$want" "$reason"; then
+    state=$want
+    if [ "$reason" = "agents finished" ] && [ "${last_mode:-auto}" = auto ]; then
+      play_sound "$SOUND_DONE" "agents-finished"
     fi
   fi
-
-  busyflag=0; [ -n "$busy" ] && busyflag=1
-  status_write "$state" "$lid" "$busyflag" "$paused" "$battwarn" \
-    "$(echo "$agents" | awk 'NF {print $3}' | sort -u | tr '\n' ' ')"
+  last_mode=$mode
+  lid=unknown
+  if [ "$state" -eq 1 ]; then
+    lid=open; lid_closed && lid=closed
+    if [ "$lid_state" = open ] && [ "$lid" = closed ]; then play_sound "$SOUND_LID" "lid-close"; fi
+  fi
+  lid_state=$lid
+  if [ "${publish:-1}" -eq 1 ]; then status_write; fi
 }
 
 cmd_watch() {
-  [ "${1:-}" = "--dry-run" ] && DRY=1
+  local publish=1
+  if ! [[ "$POLL_INTERVAL" =~ ^[1-9][0-9]*$ ]]; then
+    echo "POLL_INTERVAL must be a positive whole number of seconds" >&2
+    return 1
+  fi
+  if [ "${1:-}" = "--dry-run" ]; then
+    DRY=1; publish=0
+  else
+    mkdir -p "$STATE_DIR" || return 1
+  fi
   trap 'set_protection 0 "watcher exiting"; trap - EXIT; exit 0' INT TERM EXIT
   set_protection 0 "startup reset"
-  state=0; idle_count=0; batt_warn_at=0
-  lid_state="open"; lid_closed && lid_state="closed"
-  # Poll the lid every second so a lid flip gets a tick (and its sound)
-  # promptly; the full agent scan still runs every POLL_INTERVAL.
-  local since_tick=$POLL_INTERVAL lid_now
+  state=0; idle_count=0; batt_warn_at=0; lid_state=unknown
+  local elapsed lid
   while true; do
-    lid_now="open"; lid_closed && lid_now="closed"
-    if [ "$lid_now" != "$lid_state" ] || [ "$since_tick" -ge "$POLL_INTERVAL" ]; then
-      watch_tick
-      since_tick=0
+    watch_tick
+    if [ -x "$ACTIVITY" ] && "$ACTIVITY" wait "$POLL_INTERVAL" "$lid_state" "$STATE_DIR"; then
+      continue
     fi
-    sleep 1
-    since_tick=$((since_tick + 1))
+    if [ "$state" -eq 0 ]; then
+      sleep "$POLL_INTERVAL"
+      continue
+    fi
+    # Only a protected Mac needs fast lid detection.
+    for ((elapsed=1; elapsed<=POLL_INTERVAL; elapsed++)); do
+      sleep 1
+      [ "$elapsed" -eq "$POLL_INTERVAL" ] && break
+      [ -e "$STATE_DIR/disabled" ] && break
+      lid=open; lid_closed && lid=closed
+      [ "$lid" != "$lid_state" ] && break
+    done
   done
 }
 
 need_root() { [ "$(id -u)" -eq 0 ] || { echo "claudeffeine $1 requires sudo" >&2; exit 1; }; }
 
+activity_swift_source() {
+  cat <<'SWIFT'
+import Foundation
+import SQLite3
+import IOKit
+
+// Sleep until a mode change or the next scan. Sample the lid only while protected.
+if CommandLine.arguments.count == 5, CommandLine.arguments[1] == "wait" {
+    let args = CommandLine.arguments
+    let fd = open(args[4], O_EVTONLY)
+    guard fd >= 0, let seconds = Int(args[2]), seconds > 0 else { exit(1) }
+    let changes = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write, queue: .global())
+    let changed = DispatchSemaphore(value: 0)
+    changes.setEventHandler { changed.signal() }
+    changes.resume()
+    if args[3] == "unknown" {
+        _ = changed.wait(timeout: .now() + .seconds(seconds))
+    } else {
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard root != 0 else { exit(1) }
+        for _ in 0..<seconds {
+            guard let closed = IORegistryEntryCreateCFProperty(root, "AppleClamshellState" as CFString,
+                  nil, 0)?.takeRetainedValue() as? Bool else { exit(1) }
+            if closed != (args[3] == "closed") || changed.wait(timeout: .now() + 1) == .success { break }
+        }
+    }
+    exit(0)
+}
+
+// The system daemon must drop privileges before opening any user-owned files.
+func userHome() -> String {
+    if geteuid() != 0 { return ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory() }
+    var console = stat()
+    guard stat("/dev/console", &console) == 0, console.st_uid != 0,
+          let account = getpwuid(console.st_uid)?.pointee else { exit(1) }
+    let home = String(cString: account.pw_dir)
+    guard setgroups(0, nil) == 0, setgid(account.pw_gid) == 0,
+          setuid(console.st_uid) == 0 else { exit(1) }
+    return home
+}
+
+// A blocked user file must not stall the daemon's battery checks.
+alarm(3)
+let home = userHome()
+let uid = getuid()
+let fm = FileManager.default
+let sessions = home + "/.claude/sessions"
+struct Session: Decodable { let pid: Int32; let status: String }
+for file in (try? fm.contentsOfDirectory(atPath: sessions)) ?? [] where file.hasSuffix(".json") {
+    guard let data = fm.contents(atPath: sessions + "/" + file),
+          let session = try? JSONDecoder().decode(Session.self, from: data),
+          file == "\(session.pid).json" else { continue }
+    switch session.status {
+    case "busy", "working": print("@claude", uid, session.pid, "busy")
+    case "idle", "waiting": print("@claude", uid, session.pid, "idle")
+    default: break
+    }
+}
+
+// Crashed Codex turns can stay inProgress. Only consult a live writer's newest turn.
+func hasWriter(_ path: String) -> Bool {
+    let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    guard fd >= 0 else { return false }
+    defer { close(fd) }
+    var lock = flock()
+    lock.l_type = Int16(F_WRLCK)
+    return fcntl(fd, F_GETLK, &lock) == 0 && lock.l_type != F_UNLCK
+}
+
+func codexActivity() -> String? {
+    let dir = home + "/.codex/thread-writer-locks"
+    guard let files = try? fm.contentsOfDirectory(atPath: dir) else { return nil }
+    let threads = files.filter { $0.hasSuffix(".lock") && UUID(uuidString: String($0.dropLast(5))) != nil
+        && hasWriter(dir + "/" + $0) }
+    guard !threads.isEmpty else { return nil }
+    var db: OpaquePointer?
+    defer { sqlite3_close(db) }
+    guard sqlite3_open_v2(home + "/.codex/thread_history_1.sqlite", &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK
+        else { return nil }
+    var query: OpaquePointer?
+    let sql = "SELECT status FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1"
+    guard sqlite3_prepare_v2(db, sql, -1, &query, nil) == SQLITE_OK else { return nil }
+    defer { sqlite3_finalize(query) }
+    var result: String?
+    for file in threads {
+        sqlite3_reset(query)
+        sqlite3_bind_text(query, 1, String(file.dropLast(5)), -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        guard sqlite3_step(query) == SQLITE_ROW, let status = sqlite3_column_text(query, 0) else { continue }
+        switch String(cString: status) {
+        case "inProgress": return "busy"
+        case "completed", "failed", "interrupted": result = "idle"
+        default: break
+        }
+    }
+    return result
+}
+if let status = codexActivity() { print("@codex", uid, status) }
+SWIFT
+}
+
+# spkplay: play a sound file on the built-in speaker regardless of the
+# default output device, raising the speaker's own volume to the requested
+# level if it's lower. Other devices (headphones) are untouched.
+spkplay_swift_source() {
+  cat <<'SWIFT'
+import AppKit
+import AudioToolbox
+
+// usage: spkplay <file> [volume 0-1, default 0.75]
+let args = CommandLine.arguments
+guard args.count >= 2 else { exit(1) }
+let vol = args.count >= 3 ? (Float(args[2]) ?? 0.75) : 0.75
+
+func prop(_ selector: AudioObjectPropertySelector,
+          _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal)
+    -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress(mSelector: selector, mScope: scope,
+                               mElement: kAudioObjectPropertyElementMain)
+}
+
+func builtinSpeakerUID() -> String? {
+    var addr = prop(kAudioHardwarePropertyDevices)
+    var size: UInt32 = 0
+    let sys = AudioObjectID(kAudioObjectSystemObject)
+    guard AudioObjectGetPropertyDataSize(sys, &addr, 0, nil, &size) == 0 else { return nil }
+    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+    guard AudioObjectGetPropertyData(sys, &addr, 0, nil, &size, &ids) == 0 else { return nil }
+    for id in ids {
+        var taddr = prop(kAudioDevicePropertyTransportType)
+        var tt: UInt32 = 0
+        var tsize = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(id, &taddr, 0, nil, &tsize, &tt) == 0,
+              tt == kAudioDeviceTransportTypeBuiltIn else { continue }
+        var saddr = prop(kAudioDevicePropertyStreams, kAudioDevicePropertyScopeOutput)
+        var ssize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &saddr, 0, nil, &ssize) == 0,
+              ssize > 0 else { continue }
+        // Raise the speaker's own volume to the requested floor.
+        var vaddr = prop(kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                         kAudioDevicePropertyScopeOutput)
+        var cur: Float32 = 0
+        var vsize = UInt32(MemoryLayout<Float32>.size)
+        if AudioObjectGetPropertyData(id, &vaddr, 0, nil, &vsize, &cur) == 0, cur < vol {
+            var want = Float32(vol)
+            _ = AudioObjectSetPropertyData(id, &vaddr, 0, nil, vsize, &want)
+        }
+        var uaddr = prop(kAudioDevicePropertyDeviceUID)
+        var uid: Unmanaged<CFString>?
+        var usize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        if AudioObjectGetPropertyData(id, &uaddr, 0, nil, &usize, &uid) == 0,
+           let uid = uid {
+            return uid.takeRetainedValue() as String
+        }
+    }
+    return nil
+}
+
+guard let sound = NSSound(contentsOfFile: args[1], byReference: true) else { exit(1) }
+if let uid = builtinSpeakerUID() { sound.playbackDeviceIdentifier = uid }
+sound.volume = vol
+guard sound.play() else { exit(1) }
+// NSSound plays on the run loop; cap at 15s so a stall can't wedge the daemon.
+let deadline = Date(timeIntervalSinceNow: 15)
+while sound.isPlaying && Date() < deadline {
+    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+}
+SWIFT
+}
+
+build_helpers() {
+  local dir
+  dir=$(mktemp -d) || return 1
+  activity_swift_source > "$dir/activity.swift"
+  spkplay_swift_source > "$dir/spkplay.swift"
+  if ! swiftc -O -o "$ACTIVITY" "$dir/activity.swift"; then
+    echo "warn: task status unavailable, using process activity only" >&2
+  fi
+  if ! swiftc -O -o "$SPKPLAY" "$dir/spkplay.swift"; then
+    echo "warn: lid-close sound plays on the default output" >&2
+  fi
+  rm -rf "$dir"
+}
+
 cmd_install() {
   need_root install
-  cp "${BASH_SOURCE[0]}" "$INSTALL_PATH" && chmod 755 "$INSTALL_PATH"
+  if [ ! "${BASH_SOURCE[0]}" -ef "$INSTALL_PATH" ]; then
+    mkdir -p /usr/local/bin && install -m 755 "${BASH_SOURCE[0]}" "$INSTALL_PATH" || return 1
+  fi
+  if command -v swiftc >/dev/null 2>&1; then
+    build_helpers
+  else
+    echo "warn: swiftc unavailable, using process activity and default audio output" >&2
+  fi
   if [ ! -f "$CONF" ]; then
     cat > "$CONF" <<EOF
 # claudeffeine configuration (sourced by the daemon; shell syntax)
@@ -219,6 +446,7 @@ ACTIVE_CPU=$ACTIVE_CPU
 IDLE_GRACE=$IDLE_GRACE
 SOUNDS=$SOUNDS
 SOUND_LID='$SOUND_LID'
+LID_VOLUME=$LID_VOLUME
 SOUND_DONE='$SOUND_DONE'
 SOUND_BATT='$SOUND_BATT'
 TTY_PATTERNS='$TTY_PATTERNS'
@@ -227,7 +455,8 @@ CPU_PATTERNS='$CPU_PATTERNS'
 EOF
     echo "wrote $CONF"
   fi
-  mkdir -p "$STATE_DIR" && chmod 777 "$STATE_DIR"
+  [ ! -L "$STATE_DIR" ] && mkdir -p "$STATE_DIR" && chown root:wheel "$STATE_DIR" &&
+    chmod 1777 "$STATE_DIR" || return 1
   cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -243,14 +472,19 @@ EOF
 </dict></plist>
 EOF
   launchctl bootout system "$PLIST" 2>/dev/null
-  launchctl bootstrap system "$PLIST"
+  launchctl bootstrap system "$PLIST" || return 1
   echo "installed and started com.claudeffeine.daemon (log: $LOG)"
+  # Menu bar app is a per-user launch agent, so install it as the real user.
+  if [ -n "${SUDO_USER:-}" ]; then
+    sudo -u "$SUDO_USER" -H "$INSTALL_PATH" install-menubar \
+      || echo "menu bar app not installed; run 'claudeffeine install-menubar' manually" >&2
+  fi
 }
 
 cmd_uninstall() {
   need_root uninstall
   launchctl bootout system "$PLIST" 2>/dev/null
-  rm -f "$PLIST" "$INSTALL_PATH"
+  rm -f "$PLIST" "$INSTALL_PATH" "$SPKPLAY" "$ACTIVITY"
   pmset -a disablesleep 0
   echo "uninstalled; disablesleep reset to 0 ($CONF kept)"
 }
@@ -264,22 +498,39 @@ cmd_resume() {
   rm -f "$STATE_DIR/disabled" && echo "resumed"
 }
 
+cmd_mode() {
+  local marker="$STATE_DIR/always"
+  case "${1:-}" in
+    "") if [ -d "$marker" ]; then echo always; else echo auto; fi; return ;;
+    auto) if [ -d "$marker" ]; then rmdir "$marker" || return 1; fi ;;
+    always) mkdir -p "$marker" || return 1 ;;
+    *) echo "usage: claudeffeine mode [auto|always]" >&2; return 1 ;;
+  esac
+  echo "mode: $1"
+}
+
 cmd_status() {
   if launchctl print system/com.claudeffeine.daemon >/dev/null 2>&1; then
     echo "daemon:       running"
   else
     echo "daemon:       not loaded"
   fi
+  echo "mode:         $(cmd_mode)"
   echo "disablesleep: $(sleep_disabled_now)  (1 = lid-close protected)"
-  if [ -e "$STATE_DIR/disabled" ]; then echo "paused:       yes (claudeffeine resume)"
-  else echo "paused:       no"; fi
+  if [ -e "$STATE_DIR/disabled" ]; then
+    echo "paused:       yes (claudeffeine resume)"
+    return 0
+  fi
+  echo "paused:       no"
+  [ -d "$STATE_DIR/always" ] && return 0
+  if [ ! -x "$ACTIVITY" ]; then echo "detection:    process activity only (task helper missing)"; fi
   local agents
-  agents=$(eval "$PS_CMD" | detect_agents)
+  agents=$(scan_agents)
   if [ -n "$agents" ]; then
-    echo "active agents:"
+    echo "detected agents:"
     echo "$agents" | sed 's/^/  /'
   else
-    echo "active agents: none"
+    echo "detected agents: none"
   fi
 }
 
@@ -324,7 +575,7 @@ func readStatus() -> [String: String] {
 
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var item: NSStatusItem!
-    var lastLid = ""
+    var changes: DispatchSourceFileSystemObject?
     var lastBattWarn = ""
     var savedBrightness: Float? = loadSavedBrightness()
 
@@ -334,7 +585,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         item.menu = menu
         refreshIcon()
-        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in self.refreshIcon() }
+        let fd = open(stateDir, O_EVTONLY)
+        if fd >= 0 {
+            changes = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write, queue: .main)
+            changes?.setEventHandler { [weak self] in self?.refreshIcon() }
+            changes?.setCancelHandler { close(fd) }
+            changes?.resume()
+        }
+        // A stopped daemon cannot send a filesystem event.
+        Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in self.refreshIcon() }.tolerance = 2
     }
 
     // Dim the panel while the lid is closed under protection (disablesleep
@@ -343,9 +602,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // so a crashed daemon can't leave the panel stuck dim.
     func handleLid(_ s: [String: String], alive: Bool) {
         let lid = alive ? (s["lid"] ?? "") : ""  // stale status: ignore its lid
-        defer { if !lid.isEmpty { lastLid = lid } }
         guard let set = setBrightness else { return }
-        if lid == "closed", lastLid == "open", s["protected"] == "1", !paused {
+        if lid == "closed", s["protected"] == "1", !paused {
             var b: Float = 0
             if savedBrightness == nil, let get = getBrightness,
                get(CGMainDisplayID(), &b) == 0 {
@@ -353,7 +611,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 try? String(b).write(toFile: brightnessPath, atomically: true, encoding: .utf8)
                 _ = set(CGMainDisplayID(), dimLevel)
             }
-        } else if let b = savedBrightness, !alive || lid == "open" {
+        } else if let b = savedBrightness {
             _ = set(CGMainDisplayID(), b)
             savedBrightness = nil
             try? FileManager.default.removeItem(atPath: brightnessPath)
@@ -368,7 +626,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // battwarn from the daemon: 1 = low-battery countdown started,
-    // 2 = grace expired and the keep-awake was released.
+    // 2 = low battery forced protection off.
     func handleBattWarn(_ s: [String: String]) {
         let bw = s["battwarn"] ?? "0"
         guard bw != lastBattWarn else { return }
@@ -390,14 +648,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func refreshIcon() {
         let s = readStatus()
-        handleLid(s, alive: daemonAlive(s))
-        if daemonAlive(s) { handleBattWarn(s) }
-        let name = (daemonAlive(s) && !paused && s["protected"] == "1")
-            ? "cup.and.saucer.fill" : "cup.and.saucer"
+        let alive = daemonAlive(s)
+        handleLid(s, alive: alive)
+        if alive { handleBattWarn(s) }
+        let disabled = paused || !alive
+        let name = (!disabled && s["protected"] == "1") ? "cup.and.saucer.fill" : "cup.and.saucer"
         let img = NSImage(systemSymbolName: name, accessibilityDescription: "Claudeffeine")
         img?.isTemplate = true
         item.button?.image = img
-        item.button?.appearsDisabled = paused || !daemonAlive(s)
+        item.button?.appearsDisabled = disabled
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -409,38 +668,55 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !daemonAlive(s) {
             line("Daemon: not running")
             line("Run: sudo claudeffeine install")
+        } else if paused {
+            line("Paused")
         } else {
             line(s["protected"] == "1" ? "Keeping Mac awake" : "Sleep allowed")
-            line("Lid: " + (s["lid"] ?? "?"))
-            let agents = (s["agents"] ?? "").trimmingCharacters(in: .whitespaces)
-            if agents.isEmpty {
-                line("Agents: none")
-            } else {
-                line("Agents (" + (s["busy"] == "1" ? "working" : "idle") + "):")
-                for a in agents.split(separator: " ") {
-                    line("   " + (String(a) as NSString).lastPathComponent)
+            if s["battwarn"] == "2" { line("Low battery — plug in to resume") }
+            if s["protected"] == "1" { line("Lid: " + (s["lid"] ?? "?")) }
+            if s["mode"] == "auto" {
+                let agents = (s["agents"] ?? "").split(separator: " ")
+                let working = (s["working"] ?? "").split(separator: " ")
+                if s["protected"] == "1", working.isEmpty {
+                    line("Waiting for idle timeout")
+                } else if agents.isEmpty {
+                    line("No agents detected")
+                }
+                for a in agents.sorted() {
+                    let name = a == "claude" ? "Claude Code" : a == "codex" ? "Codex" : String(a)
+                    line(name + (working.contains(a) ? " · Working" : " · Idle"))
                 }
             }
         }
         menu.addItem(NSMenuItem.separator())
-        let toggle = NSMenuItem(title: paused ? "Resume Claudeffeine" : "Pause Claudeffeine",
-                                action: #selector(togglePause), keyEquivalent: "t")
-        toggle.target = self
-        menu.addItem(toggle)
+        let always = FileManager.default.fileExists(atPath: stateDir + "/always")
+        for (title, mode) in [("Auto", "auto"), ("Always On", "always")] {
+            let option = menu.addItem(withTitle: title, action: #selector(selectMode(_:)), keyEquivalent: "")
+            option.target = self
+            option.representedObject = mode
+            option.state = (always == (mode == "always")) ? .on : .off
+        }
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(NSMenuItem(title: "Quit",
-                                action: #selector(NSApplication.terminate(_:)),
-                                keyEquivalent: "q"))
-        refreshIcon()
+        let toggle = menu.addItem(withTitle: paused ? "Resume Claudeffeine" : "Pause Claudeffeine",
+                                  action: #selector(togglePause), keyEquivalent: "t")
+        toggle.target = self
+        menu.addItem(withTitle: "Quit Menu Bar App", action: #selector(NSApplication.terminate(_:)),
+                     keyEquivalent: "q")
     }
 
-    @objc func togglePause() {
-        let fm = FileManager.default
-        if paused {
-            try? fm.removeItem(atPath: disabledPath)
-        } else {
-            try? fm.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
-            fm.createFile(atPath: disabledPath, contents: nil)
+    @objc func selectMode(_ sender: NSMenuItem) {
+        if let mode = sender.representedObject as? String { run(["mode", mode]) }
+    }
+
+    @objc func togglePause() { run([paused ? "resume" : "pause"]) }
+
+    func run(_ args: [String]) {
+        do {
+            let task = try Process.run(URL(fileURLWithPath: "/usr/local/bin/claudeffeine"), arguments: args)
+            task.waitUntilExit()
+            if task.terminationStatus != 0 { NSSound.beep() }
+        } catch {
+            NSAlert(error: error).runModal()
         }
         refreshIcon()
     }
@@ -460,6 +736,9 @@ MENUBAR_APP="${HOME:-}/Applications/Claudeffeine.app"
 MENUBAR_AGENT="${HOME:-}/Library/LaunchAgents/com.claudeffeine.menubar.plist"
 
 cmd_install_menubar() {
+  # Per-user launch agent: as root it would build root-owned files and target
+  # the wrong launchd domain (gui/0), leaving a loaded-but-dead agent.
+  [ "$(id -u)" -eq 0 ] && { echo "run install-menubar as your user, not root" >&2; exit 1; }
   command -v swiftc >/dev/null 2>&1 || {
     echo "swiftc not found; install Xcode Command Line Tools (xcode-select --install)" >&2
     exit 1
@@ -468,6 +747,9 @@ cmd_install_menubar() {
   src=$(mktemp -d)/Claudeffeine.swift
   menubar_swift_source > "$src"
   mkdir -p "$MENUBAR_APP/Contents/MacOS"
+  # A stale binary (running, or root-owned from an old root install) makes
+  # the linker fail to write; unlink first.
+  rm -f "$MENUBAR_APP/Contents/MacOS/Claudeffeine"
   cat > "$MENUBAR_APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -493,7 +775,10 @@ EOF
 </dict></plist>
 EOF
   launchctl bootout "gui/$(id -u)" "$MENUBAR_AGENT" 2>/dev/null
-  launchctl bootstrap "gui/$(id -u)" "$MENUBAR_AGENT"
+  launchctl bootstrap "gui/$(id -u)" "$MENUBAR_AGENT" || return 1
+  # RunAtLoad can race and leave the job loaded but exited; kickstart is a
+  # no-op when it's already running.
+  launchctl kickstart "gui/$(id -u)/com.claudeffeine.menubar" 2>/dev/null
   echo "menu bar app installed and started ($MENUBAR_APP)"
 }
 
@@ -510,11 +795,12 @@ main() {
     install) cmd_install ;;
     uninstall) cmd_uninstall ;;
     status) cmd_status ;;
+    mode) cmd_mode "${2:-}" ;;
     pause) cmd_pause ;;
     resume) cmd_resume ;;
     install-menubar) cmd_install_menubar ;;
     uninstall-menubar) cmd_uninstall_menubar ;;
-    *) echo "usage: claudeffeine {install|uninstall|install-menubar|uninstall-menubar|status|pause|resume|watch [--dry-run]}" >&2; exit 1 ;;
+    *) echo "usage: claudeffeine {install|uninstall|install-menubar|uninstall-menubar|status|mode [auto|always]|pause|resume|watch [--dry-run]}" >&2; exit 1 ;;
   esac
 }
 
